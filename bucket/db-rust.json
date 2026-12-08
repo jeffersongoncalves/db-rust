@@ -7,11 +7,11 @@
   "architecture": {
     "64bit": {
       "url": "https://github.com/jeffersongoncalves/db-rust/releases/download/0.1.0/db-rust-0.1.0-x86_64-pc-windows-msvc.zip",
-      "hash": ""
+      "hash": "5103bb1bfbef4182eeae6b81c37c4aa27cf8b795cc7f1c096a2a8b24c1fc7b57"
     },
     "arm64": {
       "url": "https://github.com/jeffersongoncalves/db-rust/releases/download/0.1.0/db-rust-0.1.0-aarch64-pc-windows-msvc.zip",
-      "hash": ""
+      "hash": "9c93286694fb56650a1f0388185e54d0aa5c80fea921e2809dd35dc7b8578b89"
     }
   },
   "bin": "db.exe",
