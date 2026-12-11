@@ -1,6 +1,6 @@
 [package]
 name = "db-rust"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Read-only CLI to inspect and query MySQL, PostgreSQL and SQLite through named connection profiles, with SSH tunnels and table/json/csv output."
