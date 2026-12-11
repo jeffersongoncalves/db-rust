@@ -1,17 +1,17 @@
 {
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Read-only MySQL/PostgreSQL/SQLite inspector: tables, columns, samples, queries and benchmarks through named connection profiles, SSH tunnels, table/json/csv output.",
   "homepage": "https://github.com/jeffersongoncalves/db-rust",
   "license": "MIT",
   "notes": "Installs as `db`. Run `composer global remove jeffersongoncalves/db-cli` first if you have the PHP version.",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/jeffersongoncalves/db-rust/releases/download/0.1.0/db-rust-0.1.0-x86_64-pc-windows-msvc.zip",
-      "hash": "5103bb1bfbef4182eeae6b81c37c4aa27cf8b795cc7f1c096a2a8b24c1fc7b57"
+      "url": "https://github.com/jeffersongoncalves/db-rust/releases/download/0.2.0/db-rust-0.2.0-x86_64-pc-windows-msvc.zip",
+      "hash": "609d5cbf8205c8d3da88e421d9c449f4c82c0598100a1932ff53941b58e8396d"
     },
     "arm64": {
-      "url": "https://github.com/jeffersongoncalves/db-rust/releases/download/0.1.0/db-rust-0.1.0-aarch64-pc-windows-msvc.zip",
-      "hash": "9c93286694fb56650a1f0388185e54d0aa5c80fea921e2809dd35dc7b8578b89"
+      "url": "https://github.com/jeffersongoncalves/db-rust/releases/download/0.2.0/db-rust-0.2.0-aarch64-pc-windows-msvc.zip",
+      "hash": "9596668e136ea970e6e15222f7317307f78772e912980c4ff17aa046febea336"
     }
   },
   "bin": "db.exe",
