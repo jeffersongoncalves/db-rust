@@ -51,11 +51,11 @@ db connections:list
 db connections:remove alfa    # asks first; --force skips the question
 ```
 
-Every `connections:add` option can be passed on the command line (`--driver=mysql|pgsql|sqlite`, `--host`, `--port`, `--database`, `--username`, `--password`, `--ssh-host`, `--ssh-port`, `--ssh-username`, `--ssh-private-key`, `--docker-container`); add `-n` (`--no-interaction`) to never prompt and take the defaults. For SQLite, `--database` is the file path. For MySQL/PostgreSQL, leave `--database` empty to connect to the server only and pick a database per command with `--database`.
+Every `connections:add` option can be passed on the command line (`--driver=mysql|pgsql|sqlite`, `--host`, `--port`, `--database`, `--username`, `--password`, `--ssh-host`, `--ssh-port`, `--ssh-username`, `--ssh-private-key`, `--docker-container`, `--ssl-mode`, `--ssl-ca`, `--ssl-cert`, `--ssl-key`); add `-n` (`--no-interaction`) to never prompt and take the defaults. For SQLite, `--database` is the file path. For MySQL/PostgreSQL, leave `--database` empty to connect to the server only and pick a database per command with `--database`.
 
 ### Import from a connection URL
 
-To import a profile from a connection URL (e.g. TablePlus "Copy as URL"), run `connections:import` without arguments and paste the URL at the masked prompt, which keeps the password out of your shell history and process list. You can also pass the URL as an argument, wrapped in **single quotes**: inside double quotes the shell expands `$...` in the password. The profile name comes from the URL's `?name=` parameter unless you pass one; other parameters are ignored. Raw `#`, `@`, `/` and `$` in the password are fine, but a raw `?` after a raw `@` (e.g. `a@b?c`) is not: percent-encode it as `%3F`.
+To import a profile from a connection URL (e.g. TablePlus "Copy as URL"), run `connections:import` without arguments and paste the URL at the masked prompt, which keeps the password out of your shell history and process list. You can also pass the URL as an argument, wrapped in **single quotes**: inside double quotes the shell expands `$...` in the password. The profile name comes from the URL's `?name=` parameter unless you pass one; libpq's `sslmode`, `sslrootcert`, `sslcert` and `sslkey` set the [TLS options](#tls-and-client-certificates); other parameters are ignored. Raw `#`, `@`, `/` and `$` in the password are fine, but a raw `?` after a raw `@` (e.g. `a@b?c`) is not: percent-encode it as `%3F`.
 
 ```console
 db connections:import            # paste the URL at the prompt (recommended)
@@ -65,7 +65,7 @@ db connections:import 'postgresql://app:secret@10.0.0.5:5432/app' prod --force
 
 ### Import from a query
 
-When credentials live in another database (e.g. a tenant registry), create profiles straight from a read-only query run on an existing profile with `connections:import-query`. Each row becomes one profile; alias the columns to `name`, `driver`, `host`, `port`, `database`, `username`, `password`, `ssh_host`, `ssh_port`, `ssh_username`, `ssh_private_key` or `docker_container`. The credentials go from database to config file without touching the shell, and passwords are never printed. `--name` names the profile when the query returns a single row, `--set=key=value` (repeatable) fills columns the query does not return, the driver defaults to the source's, and existing profiles are skipped unless you pass `--force`.
+When credentials live in another database (e.g. a tenant registry), create profiles straight from a read-only query run on an existing profile with `connections:import-query`. Each row becomes one profile; alias the columns to `name`, `driver`, `host`, `port`, `database`, `username`, `password`, `ssh_host`, `ssh_port`, `ssh_username`, `ssh_private_key`, `docker_container`, `ssl_mode`, `ssl_ca`, `ssl_cert` or `ssl_key`. The credentials go from database to config file without touching the shell, and passwords are never printed. `--name` names the profile when the query returns a single row, `--set=key=value` (repeatable) fills columns the query does not return, the driver defaults to the source's, and existing profiles are skipped unless you pass `--force`.
 
 ```console
 db connections:import-query registry "SELECT CONCAT(LOWER(code), '-prod') AS name, db_host AS host, db_port AS port, db_name AS `database`, db_user AS username, db_pass AS password FROM tenants"
@@ -81,6 +81,22 @@ db connections:add prod --driver=pgsql --host=127.0.0.1 --port=5432 --username=a
 ```
 
 If the database runs in a Docker container with no published port (Coolify, Dokploy, ...), add `--docker-container=<name>`. On every connect `db` runs `docker inspect` over the same SSH connection to get the container's IP and forwards to it instead of `--host`, so the profile keeps working when the container is recreated. If no container has that exact name, the first running container whose name starts with it is used, so a Docker Swarm service name (`<stack>_<service>`) matches its current task. The `docker_gwbridge` IP is preferred (swarm overlay IPs are not reachable from the host); otherwise, on several networks, the first IP is used. The SSH user must be allowed to run `docker` without sudo.
+
+### TLS and client certificates
+
+For servers that require TLS, a trusted CA or a client certificate (mTLS), MySQL and PostgreSQL profiles take:
+
+| Option | Meaning |
+|--------|---------|
+| `--ssl-mode` | `disable`, `prefer`, `require`, `verify-ca` or `verify-full` (libpq names) |
+| `--ssl-ca` | CA certificate file (PEM, several allowed, or DER) the server certificate must chain to |
+| `--ssl-cert` / `--ssl-key` | Client certificate and its private key (PEM, PKCS#1, PKCS#8 or SEC1); always given together |
+
+`require` encrypts without checking the server certificate; `verify-ca` checks it chains to `--ssl-ca`; `verify-full` also checks it was issued for the profile's `--host`. Without `--ssl-mode` the mode is `verify-ca` when `--ssl-ca` is set, `require` when only a client certificate is, and otherwise the old default: PostgreSQL `prefer` (TLS when the server offers it, certificate not verified) and MySQL unencrypted (MySQL treats `prefer` the same way). Through an SSH tunnel, PostgreSQL still checks `verify-full` against `--host`, but MySQL checks it against `127.0.0.1`, so use `verify-ca` for MySQL behind a tunnel.
+
+```console
+db connections:add acme --driver=pgsql --host=db.acme.com --username=app --ssl-mode=verify-full --ssl-ca=/etc/ssl/acme/ca.pem --ssl-cert=/etc/ssl/acme/client.pem --ssl-key=/etc/ssl/acme/client.key
+```
 
 ## Commands
 
@@ -128,7 +144,7 @@ Every read command accepts `--format=table|json|csv` (default `table`). `json` i
 
 ## Drivers
 
-All three drivers are built in (pure Rust MySQL and PostgreSQL clients, bundled SQLite), so nothing else needs to be installed. PostgreSQL uses TLS when the server offers it, like libpq's default `sslmode=prefer` (the certificate is not verified).
+All three drivers are built in (pure Rust MySQL and PostgreSQL clients, bundled SQLite), so nothing else needs to be installed. TLS is built in too (rustls); see [TLS and client certificates](#tls-and-client-certificates).
 
 ## Exit codes
 

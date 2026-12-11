@@ -32,6 +32,7 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)] // parsed once per run; boxing buys nothing
 enum Command {
     /// Time read-only SQL statements over N runs (min/avg/median/max)
     Benchmark {
@@ -93,6 +94,18 @@ enum Command {
         /// Docker container running the database on the SSH host; its IP is resolved on every connect and used instead of --host
         #[arg(long)]
         docker_container: Option<String>,
+        /// TLS mode: disable, prefer, require, verify-ca or verify-full (default: verify-ca with --ssl-ca, require with only --ssl-cert, else pgsql prefer / mysql off)
+        #[arg(long)]
+        ssl_mode: Option<String>,
+        /// CA certificate file (PEM or DER) the server certificate must chain to
+        #[arg(long)]
+        ssl_ca: Option<String>,
+        /// Client certificate file (PEM), for servers that require one (needs --ssl-key)
+        #[arg(long)]
+        ssl_cert: Option<String>,
+        /// Client private key file (PEM)
+        #[arg(long)]
+        ssl_key: Option<String>,
     },
     /// Save a connection profile from a connection URL (e.g. exported from TablePlus); prompts for the URL when omitted
     #[command(name = "connections:import")]
@@ -110,7 +123,7 @@ enum Command {
     ConnectionsImportQuery {
         /// Saved connection profile to read the credentials from
         source: String,
-        /// Read-only query returning one row per profile. Columns: name (required), driver, host, port, database, username, password, ssh_host, ssh_port, ssh_username, ssh_private_key, docker_container
+        /// Read-only query returning one row per profile. Columns: name (required), driver, host, port, database, username, password, ssh_host, ssh_port, ssh_username, ssh_private_key, docker_container, ssl_mode, ssl_ca, ssl_cert, ssl_key
         sql: String,
         /// Profile name when the query returns a single row (instead of a "name" column)
         #[arg(long)]
@@ -326,6 +339,10 @@ fn run(command: Command, out: &Out, prompt: &Prompt) -> Result<bool, String> {
             ssh_username,
             ssh_private_key,
             docker_container,
+            ssl_mode,
+            ssl_ca,
+            ssl_cert,
+            ssl_key,
         } => {
             let opt = |v: Option<String>| v.filter(|s| php_truthy(s));
             let name = opt(name).map_or_else(|| prompt.text("Profile name", "", "", true), Ok)?;
@@ -392,6 +409,11 @@ fn run(command: Command, out: &Out, prompt: &Prompt) -> Result<bool, String> {
                 connection.database = database;
                 connection.username = Some(username).filter(|s| php_truthy(s));
                 connection.password = Some(password).filter(|s| php_truthy(s));
+                // ponytail: flags only, no prompts; most servers need no TLS files.
+                connection.ssl_mode = opt(ssl_mode);
+                connection.ssl_ca = opt(ssl_ca);
+                connection.ssl_cert = opt(ssl_cert);
+                connection.ssl_key = opt(ssl_key);
 
                 if php_truthy(&ssh_host) {
                     let ssh_port = opt(ssh_port)

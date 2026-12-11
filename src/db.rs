@@ -4,6 +4,7 @@
 use crate::config::Connection;
 use crate::ssh;
 use serde_json::{Map, Number, Value};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -38,9 +39,26 @@ pub fn connect(connection: &Connection) -> Result<(Db, Option<ssh::Tunnel>), Str
     };
     let host = host.filter(|h| !h.is_empty());
     let database = Some(connection.database.clone()).filter(|d| !d.is_empty());
+    let ssl_mode = ssl_mode(connection)?;
     let db = match connection.driver.as_str() {
         "mysql" => {
+            let ssl = match ssl_mode {
+                // ponytail: the mysql crate has no opportunistic TLS, so prefer
+                // stays plain like before. Ceiling: verify-full through an SSH
+                // tunnel checks the name against 127.0.0.1; use verify-ca there.
+                None | Some("disable" | "prefer") => None,
+                Some(mode) => Some(
+                    mysql::SslOpts::default()
+                        .with_root_cert_path(connection.ssl_ca.clone().map(PathBuf::from))
+                        .with_client_identity(client_files(connection)?.map(|(cert, key)| {
+                            mysql::ClientIdentity::new(PathBuf::from(cert), PathBuf::from(key))
+                        }))
+                        .with_danger_accept_invalid_certs(mode == "require")
+                        .with_danger_skip_domain_validation(mode == "verify-ca"),
+                ),
+            };
             let opts = mysql::OptsBuilder::new()
+                .ssl_opts(ssl)
                 .ip_or_hostname(host.or(Some("localhost".into())))
                 .tcp_port(port.unwrap_or(3306) as u16)
                 .db_name(database)
@@ -64,7 +82,26 @@ pub fn connect(connection: &Connection) -> Result<(Db, Option<ssh::Tunnel>), Str
             if let Some(password) = &connection.password {
                 config.password(password);
             }
-            let client = config.connect(pg_tls()).map_err(|e| e.to_string())?;
+            config.ssl_mode(match ssl_mode {
+                None | Some("prefer") => postgres::config::SslMode::Prefer,
+                Some("disable") => postgres::config::SslMode::Disable,
+                Some(_) => postgres::config::SslMode::Require,
+            });
+            // The certificate is checked against the profile's host, not the
+            // tunnel's 127.0.0.1.
+            let name = connection
+                .host
+                .as_deref()
+                .filter(|h| !h.is_empty())
+                .unwrap_or("localhost");
+            let tls = pg_tls(connection, ssl_mode.unwrap_or("prefer"), name)?;
+            // "db error" alone hides why the server refused (e.g. a missing client cert).
+            let client = config
+                .connect(tls)
+                .map_err(|e| match std::error::Error::source(&e) {
+                    Some(cause) => format!("{e}: {cause}"),
+                    None => e.to_string(),
+                })?;
             Db::Pgsql(client)
         }
         "sqlite" => {
@@ -75,12 +112,111 @@ pub fn connect(connection: &Connection) -> Result<(Db, Option<ssh::Tunnel>), Str
     Ok((db, tunnel))
 }
 
-/// libpq's default `sslmode=prefer`: TLS when the server offers it, without
-/// verifying the certificate (what PDO pgsql did).
-fn pg_tls() -> tokio_postgres_rustls::MakeRustlsConnect {
+/// The profile's TLS mode: the one set, else verify-ca with a CA file, require
+/// with only a client certificate, or None (the driver's old default).
+fn ssl_mode(c: &Connection) -> Result<Option<&str>, String> {
+    let mode = match c.ssl_mode.as_deref().filter(|m| !m.is_empty()) {
+        Some(m) => Some(m),
+        None if c.ssl_ca.is_some() => Some("verify-ca"),
+        None if c.ssl_cert.is_some() => Some("require"),
+        None => None,
+    };
+    match mode {
+        Some("disable" | "prefer" | "require" | "verify-ca" | "verify-full") | None => Ok(mode),
+        Some(m) => Err(format!(
+            "Invalid ssl_mode \"{m}\". Use disable, prefer, require, verify-ca or verify-full."
+        )),
+    }
+}
+
+/// The client certificate and key paths, both or neither.
+fn client_files(c: &Connection) -> Result<Option<(&str, &str)>, String> {
+    match (c.ssl_cert.as_deref(), c.ssl_key.as_deref()) {
+        (Some(cert), Some(key)) => Ok(Some((cert, key))),
+        (None, None) => Ok(None),
+        _ => Err("ssl_cert and ssl_key must be set together.".into()),
+    }
+}
+
+/// Certificates from a PEM file (several allowed), or the whole file as one DER.
+fn load_certs(path: &str) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>, String> {
+    use rustls::pki_types::{CertificateDer, pem::PemObject};
+    let fail = |e: &dyn std::fmt::Display| format!("Could not read certificate {path}: {e}");
+    let bytes = std::fs::read(path).map_err(|e| fail(&e))?;
+    let certs = CertificateDer::pem_slice_iter(&bytes)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| fail(&e))?;
+    Ok(if certs.is_empty() {
+        vec![CertificateDer::from(bytes)]
+    } else {
+        certs
+    })
+}
+
+/// TLS for tokio-postgres. prefer/require encrypt without verifying the
+/// certificate (prefer is libpq's default, what PDO pgsql did); verify-ca
+/// checks the chain against ssl_ca, verify-full also checks `name`.
+fn pg_tls(
+    c: &Connection,
+    mode: &str,
+    name: &str,
+) -> Result<tokio_postgres_rustls::MakeRustlsConnect, String> {
+    use rustls::client::WebPkiServerVerifier;
     use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-    use rustls::{DigitallySignedStruct, SignatureScheme};
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime, pem::PemObject};
+    use rustls::{CertificateError, DigitallySignedStruct, SignatureScheme};
+
+    /// WebPKI chain check; `name` None skips the hostname check (verify-ca).
+    #[derive(Debug)]
+    struct Verify {
+        inner: Arc<WebPkiServerVerifier>,
+        name: Option<ServerName<'static>>,
+    }
+
+    impl ServerCertVerifier for Verify {
+        fn verify_server_cert(
+            &self,
+            end_entity: &CertificateDer<'_>,
+            intermediates: &[CertificateDer<'_>],
+            server_name: &ServerName<'_>,
+            ocsp: &[u8],
+            now: UnixTime,
+        ) -> Result<ServerCertVerified, rustls::Error> {
+            let name = self.name.as_ref().unwrap_or(server_name);
+            match self
+                .inner
+                .verify_server_cert(end_entity, intermediates, name, ocsp, now)
+            {
+                Err(rustls::Error::InvalidCertificate(
+                    CertificateError::NotValidForName
+                    | CertificateError::NotValidForNameContext { .. },
+                )) if self.name.is_none() => Ok(ServerCertVerified::assertion()),
+                result => result,
+            }
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            self.inner.verify_tls12_signature(message, cert, dss)
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            self.inner.verify_tls13_signature(message, cert, dss)
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            self.inner.supported_verify_schemes()
+        }
+    }
 
     #[derive(Debug)]
     struct Prefer(Arc<rustls::crypto::CryptoProvider>);
@@ -131,13 +267,49 @@ fn pg_tls() -> tokio_postgres_rustls::MakeRustlsConnect {
     }
 
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let config = rustls::ClientConfig::builder_with_provider(provider.clone())
+    let verifier: Arc<dyn ServerCertVerifier> = match mode {
+        "verify-ca" | "verify-full" => {
+            let ca = c
+                .ssl_ca
+                .as_deref()
+                .ok_or_else(|| format!("ssl_mode {mode} needs an ssl_ca file."))?;
+            let mut roots = rustls::RootCertStore::empty();
+            for cert in load_certs(ca)? {
+                roots
+                    .add(cert)
+                    .map_err(|e| format!("Invalid CA certificate {ca}: {e}"))?;
+            }
+            let inner =
+                WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+                    .build()
+                    .map_err(|e| e.to_string())?;
+            let name = match mode {
+                "verify-full" => Some(
+                    ServerName::try_from(name.to_string())
+                        .map_err(|e| format!("Invalid host name {name}: {e}"))?,
+                ),
+                _ => None,
+            };
+            Arc::new(Verify { inner, name })
+        }
+        _ => Arc::new(Prefer(provider.clone())),
+    };
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .expect("aws-lc-rs supports the default TLS versions")
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(Prefer(provider)))
-        .with_no_client_auth();
-    tokio_postgres_rustls::MakeRustlsConnect::new(config)
+        .with_custom_certificate_verifier(verifier);
+    let config = match client_files(c)? {
+        Some((cert, key)) => {
+            let key = PrivateKeyDer::from_pem_file(key)
+                .map_err(|e| format!("Could not read private key {key}: {e}"))?;
+            builder
+                .with_client_auth_cert(load_certs(cert)?, key)
+                .map_err(|e| format!("Invalid client certificate: {e}"))?
+        }
+        None => builder.with_no_client_auth(),
+    };
+    Ok(tokio_postgres_rustls::MakeRustlsConnect::new(config))
 }
 
 /// Run one statement and fetch every row, with PDO's native types: integers
@@ -466,6 +638,33 @@ fn assert_identifier(identifier: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolves_and_validates_the_tls_mode() {
+        let mut c = Connection::new("x", "pgsql");
+        assert_eq!(ssl_mode(&c), Ok(None));
+        c.ssl_cert = Some("c.pem".into());
+        assert_eq!(ssl_mode(&c), Ok(Some("require")));
+        c.ssl_ca = Some("ca.pem".into());
+        assert_eq!(ssl_mode(&c), Ok(Some("verify-ca")));
+        c.ssl_mode = Some("verify-full".into());
+        assert_eq!(ssl_mode(&c), Ok(Some("verify-full")));
+        c.ssl_mode = Some("strict".into());
+        assert!(ssl_mode(&c).is_err());
+
+        // A certificate without its key is refused before connecting.
+        assert!(client_files(&c).is_err());
+        c.ssl_key = Some("k.pem".into());
+        assert_eq!(client_files(&c), Ok(Some(("c.pem", "k.pem"))));
+    }
+
+    #[test]
+    fn verifying_modes_need_a_ca_file() {
+        let c = Connection::new("x", "pgsql");
+        let err = pg_tls(&c, "verify-full", "db.example.com").err().unwrap();
+        assert!(err.contains("needs an ssl_ca"), "{err}");
+        assert!(pg_tls(&c, "require", "db.example.com").is_ok());
+    }
 
     fn users() -> Db {
         let conn = rusqlite::Connection::open_in_memory().unwrap();

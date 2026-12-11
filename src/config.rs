@@ -19,6 +19,13 @@ pub struct Connection {
     pub ssh_username: Option<String>,
     pub ssh_private_key: Option<String>,
     pub docker_container: Option<String>,
+    /// libpq names: disable, prefer, require, verify-ca, verify-full.
+    pub ssl_mode: Option<String>,
+    /// CA certificate file (PEM or DER) the server certificate must chain to.
+    pub ssl_ca: Option<String>,
+    /// Client certificate (PEM) and its private key, for servers that require mTLS.
+    pub ssl_cert: Option<String>,
+    pub ssl_key: Option<String>,
 }
 
 impl Connection {
@@ -48,6 +55,10 @@ impl Connection {
             ssh_username: string("ssh_username"),
             ssh_private_key: string("ssh_private_key"),
             docker_container: string("docker_container"),
+            ssl_mode: string("ssl_mode"),
+            ssl_ca: string("ssl_ca"),
+            ssl_cert: string("ssl_cert"),
+            ssl_key: string("ssl_key"),
         }
     }
 
@@ -66,6 +77,17 @@ impl Connection {
         m.insert("ssh_username".into(), opt(&self.ssh_username));
         m.insert("ssh_private_key".into(), opt(&self.ssh_private_key));
         m.insert("docker_container".into(), opt(&self.docker_container));
+        // Only when set, so profiles without TLS keep the PHP-era shape.
+        for (key, value) in [
+            ("ssl_mode", &self.ssl_mode),
+            ("ssl_ca", &self.ssl_ca),
+            ("ssl_cert", &self.ssl_cert),
+            ("ssl_key", &self.ssl_key),
+        ] {
+            if value.is_some() {
+                m.insert(key.into(), opt(value));
+            }
+        }
         Value::Object(m)
     }
 
@@ -133,7 +155,13 @@ impl Connection {
         }
 
         let default_port = if driver == "mysql" { 3306 } else { 5432 };
+        // libpq-style TLS parameters (?sslmode=verify-ca&sslrootcert=...).
+        let param = |k: &str| query_param(query, k).filter(|v| !v.is_empty());
         Ok(Self {
+            ssl_mode: param("sslmode"),
+            ssl_ca: param("sslrootcert"),
+            ssl_cert: param("sslcert"),
+            ssl_key: param("sslkey"),
             name,
             driver: driver.into(),
             host: Some(match host {
@@ -398,6 +426,22 @@ mod tests {
         assert_eq!(c.host.as_deref(), Some("db.example.com"));
         assert_eq!(c.port, Some(3307));
         assert_eq!(c.database, "app");
+    }
+
+    #[test]
+    fn reads_libpq_tls_parameters_and_stores_them_only_when_set() {
+        let c = url(
+            "postgres://u:p@db.example.com/app?sslmode=verify-full&sslrootcert=C%3A%2Fca.pem&sslcert=/c.pem&sslkey=/k.pem",
+            Some("x"),
+        );
+        assert_eq!(c.ssl_mode.as_deref(), Some("verify-full"));
+        assert_eq!(c.ssl_ca.as_deref(), Some("C:/ca.pem"));
+        assert_eq!(c.ssl_cert.as_deref(), Some("/c.pem"));
+        assert_eq!(c.ssl_key.as_deref(), Some("/k.pem"));
+        assert_eq!(Connection::from_value("x", &c.to_value()), c);
+
+        let plain = url("mysql://u:p@h/db", Some("x")).to_value();
+        assert!(plain.get("ssl_mode").is_none());
     }
 
     #[test]
