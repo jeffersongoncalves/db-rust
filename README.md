@@ -34,7 +34,7 @@ winget install JeffersonGoncalves.DbRust
 **Cargo**
 
 ```console
-cargo install db-rust
+cargo install jeffersongoncalves-db-rust
 ```
 
 **Download**: grab the archive for your machine from [Releases](https://github.com/jeffersongoncalves/db-rust/releases) (`x86_64-pc-windows-msvc` for most PCs, `aarch64-pc-windows-msvc` for ARM) and put `db.exe` in a folder on your `PATH`. Linux (static musl) and macOS builds are there too.
